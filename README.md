@@ -1,34 +1,34 @@
-# Greenlight Quant Research Engine
+# Greenlight Quant Research v2
 
-## What this first release does
-- Downloads historical daily or hourly data for a basket of regular FX pairs and major cryptocurrencies.
-- Tests seven strategy families and a small, explicit parameter grid.
-- Uses a chronological 70% development / 30% untouched test split.
-- Generates signals from completed bars and enters on the next bar's open.
-- Models stop-loss, take-profit, maximum holding period, and configurable round-trip costs.
-- Ranks candidates using out-of-sample return, drawdown, and profit factor; win rate is shown but is not the sole selection metric.
-- Exports `strategy_leaderboard.csv` and `run_metadata.json`.
+## Install in Streamlit Community Cloud
+1. Create/use a separate GitHub repository named `greenlight-quant-research`.
+2. Upload `app.py`, `research_engine.py`, and `requirements.txt` to the repository root.
+3. Commit to the `main` branch.
+4. In Streamlit Community Cloud, deploy that repository with `app.py` as the main file.
+
+## What changed in v2
+- Reports separate metrics for development, validation, and final holdout.
+- Uses chronological 50% development / 25% validation / 25% holdout splits.
+- Ranks candidates using validation only; holdout metrics are not included in the score.
+- Uses fixed fractional risk accounting (default 1% equity risk per trade) instead of compounding the entire underlying price move as if every trade used 100% equity.
+- Charges round-trip cost against notional and converts it into risk units.
+- Models gap-through stops at the worse opening price.
+- If stop and target both touch in the same OHLC bar, assumes the stop happened first.
+- Displays profit factor, return, win rate, and max drawdown for all three periods.
 
 ## Important limitations
-This is a research prototype, not a profit guarantee or a live trading system. Data comes from Yahoo Finance through yfinance, not QuantConnect's institutional dataset feed or your broker's executable bid/ask prices. The default cost assumption is only a placeholder and must be replaced with realistic instrument-specific spreads, commissions, and slippage. Hourly Yahoo history is limited; daily data is the safer initial run. Results can be distorted by survivorship, data errors, parameter search, and changing market regimes. Do not trade real money based on this report.
+This is a research prototype, not a promise of profitability. Yahoo Finance data may be incomplete, synthetic, delayed, or not representative of executable broker prices. The cost assumption is a single user-set basis-point estimate, not instrument-specific spread/commission/slippage. FX and crypto contracts differ in leverage, financing, lot sizing, funding, liquidity and execution. The fixed-fractional risk model is simplified and does not implement broker margin or liquidation. The parameter grid is small and repeated strategy testing creates multiple-testing bias. A candidate must still survive rolling walk-forward testing and paper trading before any live use.
 
-## Run
-1. Install Python 3.10+.
-2. In a terminal, run:
-   `pip install -r requirements.txt`
-3. Run daily five-year research:
-   `python research_engine.py --period 5y --interval 1d --cost-bps 5`
-4. Open `results/strategy_leaderboard.csv`.
+## Run locally
+`pip install -r requirements.txt`
+`streamlit run app.py`
 
-Hourly example:
-`python research_engine.py --period 730d --interval 1h --cost-bps 8`
+## Command-line run
+`python research_engine.py --period 5y --interval 1d --cost-bps 5 --risk-pct 1`
 
-## Assets included
-FX: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, USD/CHF, NZD/USD.
+## Included symbols
+Forex: EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF, NZDUSD.
 Crypto: BTC, ETH, SOL, XRP, BNB, ADA versus USD.
 
-## Next integration step
-This prototype is deliberately kept separate from Greenlight's signal scanner. After the data feed, realistic costs, and out-of-sample methodology are verified, the winning candidate can be ported into a QuantConnect LEAN algorithm and then into Greenlight. QuantConnect's official docs describe historical requests and its research environment:
-- https://www.quantconnect.com/docs/v2/research-environment/key-concepts/research-engine
-- https://www.quantconnect.com/docs/v2/research-environment/datasets/key-concepts
-- https://www.quantconnect.com/docs/v2/writing-algorithms/historical-data/getting-started
+## Research design
+Signals use completed candles; entries occur at the next candle open. The historical series is split chronologically into development, validation and final holdout. The leaderboard is ordered by validation score, never by final holdout performance.
