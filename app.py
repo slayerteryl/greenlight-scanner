@@ -1,8 +1,6 @@
 
 import streamlit as st
-import pandas as pd
-import numpy as np
-import plotly.express as px
+import requests
 from datetime import datetime, timezone
 
 st.set_page_config(
@@ -13,74 +11,103 @@ st.set_page_config(
 
 st.title("🟢 GREENLIGHT")
 st.subheader("All-Market Trading Scanner")
-st.caption("Research and analysis dashboard — signals are not guaranteed outcomes.")
+st.caption("Read-only market data · Alerts and simulations only · No automatic trades")
 
-# Approved Pocket Option OTC watchlist
-OTC_SYMBOLS = [
-    "AUD/CHF OTC", "EUR/CHF OTC", "EUR/RUB OTC",
-    "EUR/TRY OTC", "JOD/CNY OTC", "KES/USD OTC",
-    "LBP/USD OTC", "NZD/JPY OTC", "NZD/USD OTC",
-    "UAH/USD OTC", "USD/CHF OTC", "USD/SGD OTC",
-    "USD/VND OTC", "Cardano OTC", "Avalanche OTC",
-    "BNB OTC", "Bitcoin OTC"
-]
+st.info("Connecting Greenlight to the OTCharts market-data service.")
 
-st.sidebar.header("Scanner settings")
-market = st.sidebar.selectbox(
-    "Market",
-    ["Pocket Option OTC", "Forex", "Stocks / ETFs", "Crypto", "Futures"]
-)
+BASE_URL = "https://otcharts.com"
 
-if market == "Pocket Option OTC":
-    symbols = OTC_SYMBOLS
-else:
-    symbols = []
-
-st.sidebar.write(f"Watchlist instruments: {len(symbols)}")
-st.sidebar.info("Live data connection is not configured yet.")
-
-st.warning(
-    "NO LIVE TRADING SIGNALS: Greenlight is not connected to a verified "
-    "market-data feed. Do not place trades based on this dashboard."
-)
-
-col1, col2, col3 = st.columns(3)
-col1.metric("Market", market)
-col2.metric("Instruments", len(symbols))
-col3.metric("Scanner status", "Waiting for data")
-
-st.divider()
-st.subheader("Pocket Option OTC watchlist")
-
-if symbols:
-    st.dataframe(
-        pd.DataFrame({
-            "Instrument": symbols,
-            "Data status": ["Not connected"] * len(symbols),
-            "Payout": ["Unverified"] * len(symbols),
-            "Signal": ["NO TRADE"] * len(symbols)
-        }),
-        use_container_width=True,
-        hide_index=True
+def api_get(path):
+    key = st.secrets["OTCHARTS_API_KEY"]
+    response = requests.get(
+        BASE_URL + path,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": "Greenlight-Alert-Only-Scanner/1.0",
+        },
+        timeout=20,
     )
-else:
-    st.info("The selected market will appear here when its data connector is configured.")
+
+    if not response.ok:
+        try:
+            detail = response.json().get("error") or response.json().get("message")
+        except Exception:
+            detail = response.text[:300]
+        raise RuntimeError(f"OTCharts HTTP {response.status_code}: {detail}")
+
+    return response.json()
+
+st.subheader("OTCharts connection")
+
+if st.button("Test OTCharts connection", type="primary"):
+    try:
+        with st.spinner("Checking your API key..."):
+            usage = api_get("/v1/usage")
+            venues_data = api_get("/v1/venues")
+
+        venues = {
+            item.get("id"): item
+            for item in venues_data.get("venues", [])
+            if item.get("id")
+        }
+
+        st.session_state["gl_usage"] = usage
+        st.session_state["gl_venues"] = venues
+
+        st.success("OTCharts accepted the API key.")
+
+    except KeyError:
+        st.error("The OTCHARTS_API_KEY secret is missing. Check Streamlit Settings → Secrets.")
+    except Exception as error:
+        st.error(f"Connection test failed: {error}")
+
+usage = st.session_state.get("gl_usage")
+venues = st.session_state.get("gl_venues")
+
+if usage is not None and venues is not None:
+    st.subheader("Account and data access")
+
+    streams = usage.get("streams") or {}
+    requests_info = usage.get("requests") or {}
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Data plan", usage.get("planName") or usage.get("plan") or "Not reported")
+    c2.metric(
+        "Live stream limit",
+        str(streams.get("limit", "Not reported"))
+    )
+    c3.metric(
+        "Instruments per stream",
+        str(streams.get("instrumentsPerStream", "Not reported"))
+    )
+
+    remaining = requests_info.get("remaining")
+    if remaining is not None:
+        st.write(f"API requests remaining: {remaining}")
+
+    st.write("Available market books:")
+    for book_id, book in venues.items():
+        accessible = book.get("open", True)
+        st.write(
+            f"- **{book_id}** — "
+            + ("Available" if accessible else "Unavailable")
+        )
+
+    if "otc" in venues and venues["otc"].get("open", True):
+        st.success("Pocket Option OTC book is available to this key.")
+    else:
+        st.warning("Pocket Option OTC access has not been confirmed for this key.")
+
+    if "po_live" in venues and venues["po_live"].get("open", True):
+        st.success("Pocket Option live FX book is available to this key.")
 
 st.divider()
-st.subheader("Analysis engine")
-st.write(
-    "The planned engine will compare trend continuation, breakout and retest, "
-    "liquidity sweep reversal, range mean reversion, and Pocket Auction setups."
-)
-
-st.subheader("Risk controls")
-st.write(
-    "- No automatic order placement\n"
-    "- No signal without verified market data\n"
-    "- Backtesting and paper-trading validation required\n"
-    "- Actual payout, spread, fees, and execution conditions must be checked"
-)
-
 st.caption(
-    "Updated: " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    "Greenlight does not log in to Pocket Option or place trades. "
+    "Third-party data must be checked against the platform before any decision."
+)
+st.caption(
+    "Last page update: "
+    + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 )
