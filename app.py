@@ -18,14 +18,13 @@ CRYPTO = {
 ALL_SYMBOLS = {**FX, **CRYPTO}
 
 STRATEGIES = [
-    "MACD 12/26/9 + 200 EMA",
-    "Chris Kmer market structure (OHLCV proxy)",
-    "JJ Simon fair-price / structure (adapted)",
-    "Price action: break-and-retest",
+    "Bollinger 30/2 + RSI 13 mean reversion",
+    "MACD 12/26/9 + EMA200 + S/R retest",
+    "Combined confirmation (BB/RSI + MACD/S/R)",
 ]
 
-st.title("🟢 Greenlight — 11-Instrument / 4-Strategy Scanner")
-st.caption("Four strategies scan all 11 instruments together. Regular-market Yahoo data only; research/backtesting only; no orders are placed.")
+st.title("🟢 Greenlight — 11-Instrument / 3-Strategy Scanner")
+st.caption("Three strategies scan all 11 instruments together. Regular-market Yahoo data only; research/backtesting only; no orders are placed.")
 
 with st.sidebar:
     st.header("Scan settings")
@@ -44,7 +43,7 @@ with st.sidebar:
     period_map = {"7 days": "7d", "60 days": "60d", "1 year": "1y", "2 years": "2y", "5 years": "5y", "10 years": "10y"}
     period = period_map[period_label]
     cost_bps = st.number_input("Estimated round-trip trading cost (basis points)", min_value=0.0, max_value=100.0, value=3.0, step=0.5)
-    run_scan = st.button("RUN FULL 11 × 4 SCAN", type="primary", use_container_width=True)
+    run_scan = st.button("RUN FULL 11 × 3 SCAN", type="primary", use_container_width=True)
     st.caption("Typical Yahoo Finance history limits: 1m about 7 days, 5m/15m about 60 days, hourly up to about 2 years, daily up to 10 years.")
 
 def flatten_yahoo(raw, tickers):
@@ -144,211 +143,74 @@ def add_indicators(frame):
     d = frame.copy()
     c = d["Close"]
     d["EMA200"] = c.ewm(span=200, adjust=False).mean()
-    m = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-    d["MACD"] = m
-    d["MACD_SIGNAL"] = m.ewm(span=9, adjust=False).mean()
-    d["VOL_MED20"] = d["Volume"].rolling(20).median()
-    d["VOL_RATIO"] = d["Volume"] / d["VOL_MED20"].replace(0, np.nan)
-    d["RANGE"] = (d["High"] - d["Low"]).replace(0, np.nan)
-    d["ATR14"] = d["RANGE"].rolling(14).mean()
-    d["SWING_HIGH"] = d["High"].shift(1).rolling(5).max()
-    d["SWING_LOW"] = d["Low"].shift(1).rolling(5).min()
-    d["LOWER_WICK"] = (np.minimum(d["Open"], d["Close"]) - d["Low"]) / d["RANGE"]
-    d["UPPER_WICK"] = (d["High"] - np.maximum(d["Open"], d["Close"])) / d["RANGE"]
-    d = d.join(approximate_volume_profile(d))
-    # Higher-timeframe context: hourly structure for intraday charts;
-    # weekly structure for daily charts. This is a price-only proxy, not GEX.
-    rule = None
-    if isinstance(d.index, pd.DatetimeIndex) and len(d.index) > 2:
-        median_step = pd.Series(d.index).diff().median()
-        rule = "1W" if pd.notna(median_step) and median_step >= pd.Timedelta(hours=20) else "1h"
-    if rule:
-        try:
-            htf = d[["Open", "High", "Low", "Close", "Volume"]].resample(rule).agg(
-                {"Open":"first", "High":"max", "Low":"min", "Close":"last", "Volume":"sum"}
-            ).dropna(subset=["Close"])
-            htf["HTF_EMA20"] = htf["Close"].ewm(span=20, adjust=False).mean()
-            htf["HTF_EMA50"] = htf["Close"].ewm(span=50, adjust=False).mean()
-            # Require higher-timeframe alignment and rising/falling structure.
-            htf["STRUCTURE"] = np.select(
-                [(htf["HTF_EMA20"] > htf["HTF_EMA50"]) & (htf["Close"] > htf["HTF_EMA20"]),
-                 (htf["HTF_EMA20"] < htf["HTF_EMA50"]) & (htf["Close"] < htf["HTF_EMA20"])],
-                [1, -1], default=0
-            )
-            d["HTF_STRUCTURE"] = htf["STRUCTURE"].reindex(d.index, method="ffill")
-        except Exception:
-            d["HTF_STRUCTURE"] = 0
-    else:
-        d["HTF_STRUCTURE"] = 0
-    d["HTF_STRUCTURE"] = d["HTF_STRUCTURE"].fillna(0)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    d["MACD"] = macd
+    d["MACD_SIGNAL"] = macd.ewm(span=9, adjust=False).mean()
+    # Bollinger Bands: 30-period simple average, two standard deviations.
+    d["BB_MID"] = c.rolling(30).mean()
+    bb_std = c.rolling(30).std(ddof=0)
+    d["BB_UPPER"] = d["BB_MID"] + 2.0 * bb_std
+    d["BB_LOWER"] = d["BB_MID"] - 2.0 * bb_std
+    d["BB_WIDTH"] = (d["BB_UPPER"] - d["BB_LOWER"]) / d["BB_MID"].replace(0, np.nan)
+    # RSI 13 using Wilder-style exponential smoothing.
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/13, adjust=False, min_periods=13).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/13, adjust=False, min_periods=13).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["RSI13"] = 100 - (100 / (1 + rs))
+    d.loc[(loss == 0) & (gain > 0), "RSI13"] = 100
+    d.loc[(gain == 0) & (loss > 0), "RSI13"] = 0
+    d["ATR14"] = (d["High"] - d["Low"]).rolling(14).mean()
+    # Prior 20-bar support/resistance excludes the current candle (no look-ahead).
+    d["SUPPORT20"] = d["Low"].shift(1).rolling(20).min()
+    d["RESISTANCE20"] = d["High"].shift(1).rolling(20).max()
+    # A narrow-band squeeze filter: block the lowest 15% of recent BB widths.
+    d["BB_WIDTH_FLOOR"] = d["BB_WIDTH"].rolling(100, min_periods=40).quantile(0.15)
     return d
 
-def macd_200_signals(d):
-    m, s = d["MACD"], d["MACD_SIGNAL"]
-    cross_up = (m.shift(1) <= s.shift(1)) & (m > s)
-    cross_down = (m.shift(1) >= s.shift(1)) & (m < s)
-    # The requested rule: CALL cross with both lines below zero and price > EMA200;
-    # PUT cross with both lines above zero and price < EMA200.
-    call = cross_up & (m < 0) & (s < 0) & (d["Close"] > d["EMA200"])
-    put = cross_down & (m > 0) & (s > 0) & (d["Close"] < d["EMA200"])
+def bollinger_rsi_signals(d):
+    """Transcript rules: BB(30,2) excursion plus RSI(13) extreme; avoid tight squeezes."""
+    lower = (d["Close"] < d["BB_LOWER"]) & (d["RSI13"] < 25)
+    upper = (d["Close"] > d["BB_UPPER"]) & (d["RSI13"] > 75)
+    squeeze = d["BB_WIDTH"].notna() & d["BB_WIDTH_FLOOR"].notna() & (d["BB_WIDTH"] <= d["BB_WIDTH_FLOOR"])
+    sig = np.select([lower & ~squeeze, upper & ~squeeze], [1, -1], default=0)
+    return pd.Series(sig, index=d.index, dtype=int)
+
+def macd_ema_support_resistance_signals(d):
+    """Trend-filtered retest: EMA200 direction, 20-bar S/R touch, MACD signal cross."""
+    m, signal = d["MACD"], d["MACD_SIGNAL"]
+    cross_up = (m.shift(1) <= signal.shift(1)) & (m > signal)
+    cross_down = (m.shift(1) >= signal.shift(1)) & (m < signal)
+    atr = d["ATR14"]
+    tolerance = atr * 0.25
+    support_touch = (d["Low"] <= d["SUPPORT20"] + tolerance) & (d["Close"] >= d["SUPPORT20"])
+    resistance_touch = (d["High"] >= d["RESISTANCE20"] - tolerance) & (d["Close"] <= d["RESISTANCE20"])
+    bullish_candle = d["Close"] > d["Open"]
+    bearish_candle = d["Close"] < d["Open"]
+    # Require MACD crossover in pullback zone, matching the video's stated rule.
+    call = (d["Close"] > d["EMA200"]) & support_touch & bullish_candle & cross_up & (m < 0) & (signal < 0)
+    put = (d["Close"] < d["EMA200"]) & resistance_touch & bearish_candle & cross_down & (m > 0) & (signal > 0)
     return pd.Series(np.select([call, put], [1, -1], default=0), index=d.index, dtype=int)
 
-def kmer_market_structure_signals(d):
-    """
-    Mechanical OHLCV approximation of the transcript's environment/location/
-    confirmation process. It does NOT have options GEX, bid/ask delta,
-    footprint candles, order book, or true volume-at-price data.
-    """
-    out = np.zeros(len(d), dtype=int)
-    stop = np.full(len(d), np.nan)
-    target = np.full(len(d), np.nan)
-
-    o = d["Open"].to_numpy(float)
-    h = d["High"].to_numpy(float)
-    l = d["Low"].to_numpy(float)
-    c = d["Close"].to_numpy(float)
-    structure = d["HTF_STRUCTURE"].to_numpy(float)
-    val = d["VP_VAL"].to_numpy(float)
-    vah = d["VP_VAH"].to_numpy(float)
-    vol_ratio = d["VOL_RATIO"].to_numpy(float)
-    lower_wick = d["LOWER_WICK"].to_numpy(float)
-    upper_wick = d["UPPER_WICK"].to_numpy(float)
-
-    # Pattern uses three completed candles:
-    # (1) aggressive move into discount/premium with wick + elevated volume,
-    # (2) first reversal candle, (3) retest fails to extend and closes back
-    # with the reversal. This is a candle/volume proxy for absorption + shift.
-    for i in range(2, len(d)):
-        j = i - 2
-        vol_ok = (not np.isfinite(vol_ratio[j])) or vol_ratio[j] >= 1.20
-        # Bullish idea: higher-timeframe value-up, test below value area,
-        # bearish effort with a lower wick, then bullish shift and failed retest.
-        bull_absorb = (
-            structure[j] == 1 and np.isfinite(val[j]) and c[j] < val[j]
-            and c[j] < o[j] and lower_wick[j] >= 0.30 and vol_ok
-        )
-        bull_shift = c[i-1] > o[i-1] and c[i-1] > (o[j] + c[j]) / 2
-        bull_retest_fail = (
-            l[i] > l[j] and l[i] <= max(c[i-1], o[i-1])
-            and c[i] > o[i] and c[i] > c[i-1]
-        )
-        if bull_absorb and bull_shift and bull_retest_fail:
-            out[i] = 1
-            stop[i] = min(l[j], l[i-1], l[i])
-            risk = max(o[i] - stop[i], 0)
-            if risk > 0:
-                target[i] = o[i] + 1.5 * risk
-
-        # Bearish mirror: value-down, premium test, buying effort rejected,
-        # then bearish dominance shift and failed retest.
-        bear_absorb = (
-            structure[j] == -1 and np.isfinite(vah[j]) and c[j] > vah[j]
-            and c[j] > o[j] and upper_wick[j] >= 0.30 and vol_ok
-        )
-        bear_shift = c[i-1] < o[i-1] and c[i-1] < (o[j] + c[j]) / 2
-        bear_retest_fail = (
-            h[i] < h[j] and h[i] >= min(c[i-1], o[i-1])
-            and c[i] < o[i] and c[i] < c[i-1]
-        )
-        if bear_absorb and bear_shift and bear_retest_fail:
-            out[i] = -1
-            stop[i] = max(h[j], h[i-1], h[i])
-            risk = max(stop[i] - o[i], 0)
-            if risk > 0:
-                target[i] = o[i] - 1.5 * risk
-
-    result = pd.Series(out, index=d.index, dtype=int)
-    return result, pd.Series(stop, index=d.index), pd.Series(target, index=d.index)
-
-def jj_simon_signals(d):
-    """Adapted fair-price strategy. Session open is 09:30 New York; intraday only.
-    The source is NQ futures-specific. This price/ATR adaptation is not an exact NQ clone.
-    """
-    out = pd.Series(0, index=d.index, dtype=int)
-    if not isinstance(d.index, pd.DatetimeIndex) or len(d) < 30:
-        return out
-    try:
-        idx = d.index
-        if idx.tz is None:
-            local = idx.tz_localize("UTC").tz_convert("America/New_York")
-        else:
-            local = idx.tz_convert("America/New_York")
-        if pd.Series(local.hour).max() >= 24:
-            return out
-        x = d.copy()
-        x["_local_date"] = local.date
-        x["_local_minute"] = local.hour * 60 + local.minute
-        # The session opening print is the first available bar at/after 09:30 ET.
-        for day, positions in x.groupby("_local_date", sort=False).groups.items():
-            pos = d.index.get_indexer(list(positions))
-            day_rows = x.loc[positions]
-            opening = day_rows[day_rows["_local_minute"] >= 570]
-            if opening.empty:
-                continue
-            open_idx = opening.index[0]
-            fair = float(d.loc[open_idx, "Open"])
-            open_pos = d.index.get_loc(open_idx)
-            for i in range(open_pos + 2, min(len(d), open_pos + 20)):
-                if i >= len(d): break
-                local_min = int(x["_local_minute"].iloc[i])
-                if local_min > 660: break  # first 90 minutes only
-                atr = float(d["ATR14"].iloc[i]) if pd.notna(d["ATR14"].iloc[i]) else np.nan
-                if not np.isfinite(atr) or atr <= 0: continue
-                # Reversion toward session fair price after a meaningful displacement,
-                # confirmed by a completed close through the prior 3-bar structure.
-                prior_high = float(d["High"].iloc[i-3:i].max())
-                prior_low = float(d["Low"].iloc[i-3:i].min())
-                close = float(d["Close"].iloc[i])
-                prev_close = float(d["Close"].iloc[i-1])
-                if close < fair - 0.75*atr and close > prior_high and close > prev_close:
-                    out.iloc[i] = 1
-                elif close > fair + 0.75*atr and close < prior_low and close < prev_close:
-                    out.iloc[i] = -1
-                # Opening-direction continuation after a close beyond recent structure.
-                elif i == open_pos + 2:
-                    opening_bar_dir = 1 if d["Close"].iloc[open_pos] > d["Open"].iloc[open_pos] else -1
-                    if opening_bar_dir == 1 and close > prior_high and close > fair:
-                        out.iloc[i] = 1
-                    elif opening_bar_dir == -1 and close < prior_low and close < fair:
-                        out.iloc[i] = -1
-    except Exception:
-        return pd.Series(0, index=d.index, dtype=int)
-    return out
-
-def price_action_signals(d):
-    """Five-bar swing break, pullback/retest, then confirming close; no indicator dependency."""
-    out = np.zeros(len(d), dtype=int)
-    c, o = d["Close"].to_numpy(float), d["Open"].to_numpy(float)
-    h, l = d["High"].to_numpy(float), d["Low"].to_numpy(float)
-    sh, sl = d["SWING_HIGH"].to_numpy(float), d["SWING_LOW"].to_numpy(float)
-    ema = d["EMA200"].to_numpy(float)
-    for i in range(7, len(d)):
-        level_hi, level_lo = sh[i-2], sl[i-2]
-        if not np.isfinite(level_hi) or not np.isfinite(level_lo): continue
-        # Breakout happened on the previous candle; current candle retests level
-        # and closes back in breakout direction.
-        bull_break = c[i-2] > level_hi
-        bear_break = c[i-2] < level_lo
-        if bull_break and l[i] <= level_hi and c[i] > level_hi and c[i] > o[i] and c[i] > ema[i]:
-            out[i] = 1
-        elif bear_break and h[i] >= level_lo and c[i] < level_lo and c[i] < o[i] and c[i] < ema[i]:
-            out[i] = -1
-    return pd.Series(out, index=d.index, dtype=int)
+def combined_confirmation_signals(bb_signal, macd_signal):
+    """Only issue a direction when both independent strategies agree on this candle."""
+    same_long = (bb_signal == 1) & (macd_signal == 1)
+    same_short = (bb_signal == -1) & (macd_signal == -1)
+    return pd.Series(np.select([same_long, same_short], [1, -1], default=0), index=bb_signal.index, dtype=int)
 
 def make_signals(data):
     enriched = {name: add_indicators(frame) for name, frame in data.items()}
     rows = []
     for name, d in enriched.items():
+        bb = bollinger_rsi_signals(d)
+        macd_sr = macd_ema_support_resistance_signals(d)
+        combined = combined_confirmation_signals(bb, macd_sr)
         x = pd.DataFrame(index=d.index)
         x["instrument"] = name
         x["close"] = d["Close"]
-        x[STRATEGIES[0]] = macd_200_signals(d)
-        kmer, stops, targets = kmer_market_structure_signals(d)
-        x[STRATEGIES[1]] = kmer
-        x["Kmer stop"] = stops
-        x["Kmer target (1.5R)"] = targets
-        x[STRATEGIES[2]] = jj_simon_signals(d)
-        x[STRATEGIES[3]] = price_action_signals(d)
+        x[STRATEGIES[0]] = bb
+        x[STRATEGIES[1]] = macd_sr
+        x[STRATEGIES[2]] = combined
         rows.append(x.reset_index(names="timestamp"))
     return pd.concat(rows, ignore_index=True), enriched
 
@@ -431,14 +293,8 @@ def run_backtests(data, enriched, signal_panel, cost):
                 block = panel.loc[instrument].reindex(frame.index)
                 sig = block[strat].fillna(0)
             except KeyError:
-                block = pd.DataFrame(index=frame.index)
                 sig = pd.Series(0, index=frame.index)
-            if strat == STRATEGIES[1]:
-                stops = block.get("Kmer stop", pd.Series(np.nan, index=frame.index))
-                targets = block.get("Kmer target (1.5R)", pd.Series(np.nan, index=frame.index))
-                trades = backtest_kmer(frame, sig, stops, targets, cost)
-            else:
-                trades = backtest_macd(frame, sig, cost)
+            trades = backtest_macd(frame, sig, cost)
             if not trades.empty:
                 trades["instrument"] = instrument
                 trades["strategy"] = strat
@@ -456,28 +312,26 @@ def run_backtests(data, enriched, signal_panel, cost):
         row["OOS split begins"] = str(test.timestamp.min()) if not test.empty else "Insufficient data"
         row["In-sample trades"] = len(train)
         rows.append(row)
-        if not combined.empty: all_trades.append(combined)
+        if not combined.empty:
+            all_trades.append(combined)
     return pd.DataFrame(rows), (pd.concat(all_trades, ignore_index=True) if all_trades else pd.DataFrame())
 
-st.markdown("### The four strategies")
+st.markdown("### The three strategies")
 st.markdown("""
-**1. MACD 12/26/9 + 200 EMA**
-- CALL: MACD crosses above its signal line while both are below zero, and price is above EMA200.
-- PUT: MACD crosses below its signal line while both are above zero, and price is below EMA200.
+**1. Bollinger Bands (30, 2) + RSI (13) mean reversion**
+- CALL: candle closes below the lower band and RSI is below 25.
+- PUT: candle closes above the upper band and RSI is above 75.
+- Avoids the tightest Bollinger squeeze conditions. The video's divergence discussion is treated as additional context, not a mandatory entry rule.
 
-**2. Chris Kmer market-structure process (OHLCV proxy)**
-- Higher-timeframe trend context, approximate rolling value area, rejection/volume proxy, dominance-shift candle and failed retest.
-- Stop beyond the failed-auction extreme; 1.5R target.
+**2. MACD (12, 26, 9) + 200 EMA + support/resistance retest**
+- CALL: price is above EMA200, retests prior 20-bar support, closes bullish, and MACD crosses upward with both lines below zero.
+- PUT: price is below EMA200, retests prior 20-bar resistance, closes bearish, and MACD crosses downward with both lines above zero.
 
-**3. JJ Simon fair-price / structure (adapted)**
-- Uses the 09:30 New York session open as fair price, then looks for a structure-confirmed move back toward it after displacement; it also checks early opening-direction continuation.
-- Signals are restricted to the first 90 minutes of the New York session and require intraday data. This adapts a NASDAQ-futures method to percentage/ATR-based rules; it is not an exact NQ implementation.
-
-**4. Price action: break-and-retest**
-- Detects a close beyond the prior five-bar swing, then a pullback/retest and confirming candle close; EMA200 is used as directional context.
+**3. Combined confirmation**
+- CALL or PUT only when strategies 1 and 2 produce the same direction on the same completed candle. This will naturally produce fewer signals.
 """)
-st.warning("Data limitations: Yahoo OHLCV does not provide true options GEX, call/put walls, bid/ask delta, footprint/order-flow candles or order-book behavior. Chris Kmer is therefore an explicitly labelled candle/volume approximation. JJ Simon's source method is designed for NASDAQ futures; the scanner's forex/crypto version is an ATR-based adaptation. Yahoo regular-market FX/crypto quotes are not Pocket Option OTC prices. No strategy can guarantee profitable trades.")
-st.caption("JJ Simon signals require intraday timestamps and the New York 09:30–11:00 ET window. Daily timeframe will show no JJ Simon signals. The scanner does not submit orders.")
+st.warning("The video's claimed win rates are not independently verified. Greenlight tests these rules on Yahoo Finance regular-market FX/crypto data, not Pocket Option OTC quotes. The combined strategy requires exact same-candle agreement and may produce very few trades. Backtests are simplified next-candle tests, not broker-executable simulations; no strategy guarantees a 70% win rate or profits.")
+st.caption("All indicators use completed candles. The support/resistance levels use prior candles only to avoid look-ahead. Scanner does not submit orders.")
 
 if run_scan:
     tickers = list(ALL_SYMBOLS.values())
@@ -510,7 +364,7 @@ if "gl_data" in st.session_state:
     latest = signals.sort_values("timestamp").groupby("instrument", as_index=False).tail(1).copy()
     for strat in STRATEGIES:
         latest[strat] = latest[strat].map({1:"CALL", -1:"PUT", 0:"NO TRADE"})
-    st.subheader("Latest signals — all instruments × all four strategies")
+    st.subheader("Latest signals — all instruments × all three strategies")
     st.dataframe(latest[["instrument"]+STRATEGIES].sort_values("instrument"), use_container_width=True, hide_index=True)
 
     st.subheader("Strategy agreement")
@@ -519,17 +373,17 @@ if "gl_data" in st.session_state:
         vals = [row[s] for s in STRATEGIES]
         agreement.append({"Instrument":row["instrument"], "CALL strategies":vals.count("CALL"),
                           "PUT strategies":vals.count("PUT"),
-                          "Combined view":"CALL consensus" if vals.count("CALL") >= 3 else
-                                          "PUT consensus" if vals.count("PUT") >= 3 else "NO 3-OF-4 CONSENSUS"})
+                          "Combined view":"CALL consensus" if vals.count("CALL") == 3 else
+                                          "PUT consensus" if vals.count("PUT") == 3 else "NO 3-OF-3 CONSENSUS"})
     st.dataframe(pd.DataFrame(agreement).sort_values("Instrument"), use_container_width=True, hide_index=True)
 
     cost = float(cost_bps)/10000
-    with st.spinner("Testing all four strategies across the downloaded history…"):
+    with st.spinner("Testing all three strategies across the downloaded history…"):
         perf, trades = run_backtests(data, enriched, signals, cost)
     st.subheader("Historical performance — chronological 70/30 split")
     if not perf.empty:
         st.dataframe(perf, use_container_width=True, hide_index=True)
-        st.caption("MACD, JJ Simon and price action use next-candle entry/exit for a one-candle test. Chris Kmer uses the next candle open, a stop beyond the failed-auction extreme, a 1.5R target, and a 50-candle maximum holding period. Costs are subtracted from every trade. These are simplified signal tests, not broker-executable simulations.")
+        st.caption("All three strategies use next-candle open entry and next-candle close exit for a one-candle test. Costs are subtracted from every trade. These are simplified signal tests, not broker-executable simulations.")
         if not trades.empty:
             st.subheader("Per-instrument results")
             per_rows = []
@@ -548,7 +402,7 @@ if "gl_data" in st.session_state:
     else:
         st.info("No strategy trades were generated from the downloaded history.")
 else:
-    st.info("Press **RUN FULL 11 × 4 SCAN** to download all 11 instruments together and calculate all four strategies.")
+    st.info("Press **RUN FULL 11 × 3 SCAN** to download all 11 instruments together and calculate all three strategies.")
 
 st.divider()
 st.caption("Research tool only. It does not place trades or guarantee profitable signals. Backtests are simplified and are not a forecast of future results.")
